@@ -11,12 +11,12 @@ from std_msgs.msg import Empty, Float64
 from sensor_msgs.msg import Imu, Image, CameraInfo
 from nav_msgs.msg import Odometry
 from tf2_ros import TransformBroadcaster
-from tf_transformations import quaternion_from_euler
+from tf_transformations import quaternion_from_euler, quaternion_inverse, quaternion_multiply
 from controller import Supervisor
 
 
-_F1 = np.diag([0.988324, 0.986558, 0.802580, 0.853101])
-_F2 = np.diag([0.018878, 0.025773, 0.122009, 0.122507])
+_F1 = np.diag([0.823345, 0.641387, 3.808688, 4.260513])
+_F2 = np.diag([1.089067, 0.566075, 3.741447, 4.080277])
 
 CMD_TIMEOUT_S = 1.0 / 5.0
 
@@ -89,9 +89,11 @@ class BebopWebotsFullSim(Node):
         self.eta = np.array([0.0, 0.0, self.z_ground, 0.0])
         self.nu  = np.zeros(4)
         self.u   = np.zeros(4)
+        self.u_buffer = [np.zeros(4) for _ in range(2)]
 
         self.gimbal_pitch_current_deg = -10.0
         self.gimbal_pitch_target_deg  = -10.0
+        self.gimbal_q                 = (0.0, 0.0, 0.0, 1.0)
         self.gimbal_waiting           = False
         self.gimbal_moving_pitch      = False
         self.gimbal_wait_start        = time.time()
@@ -109,6 +111,7 @@ class BebopWebotsFullSim(Node):
         self.pub_z        = self.create_publisher(Float64,      "/bebop/altitude",           10)
         self.pub_imu      = self.create_publisher(Imu,          "/bebop/imu",                10)
         self.pub_odom     = self.create_publisher(Odometry,     "/bebop/odom",               10)
+        self.pub_fullodom = self.create_publisher(Odometry,     "/bebop/fullodom",           10)
         self.pub_cam      = self.create_publisher(Image,        "/bebop/camera/image_raw",   10)
         self.pub_cam_info = self.create_publisher(CameraInfo,   "/bebop/camera/camera_info", 10)
 
@@ -129,6 +132,7 @@ class BebopWebotsFullSim(Node):
             self.mode  = "TAKING_OFF"
             self.u[:]  = 0.0
             self.nu[:] = 0.0
+            self.u_buffer = [np.zeros(4) for _ in range(2)]
             self.last_cmd_time = time.time()
 
     def land_cb(self, _):
@@ -248,7 +252,10 @@ class BebopWebotsFullSim(Node):
             self.u[2] = raw_z
             self.u[3] = raw_yaw
 
-            nu_dot  = _F1 @ self.u - _F2 @ self.nu
+            # No delay
+            u_delayed = self.u.copy()
+
+            nu_dot  = _F1 @ u_delayed - _F2 @ self.nu
             self.nu = self.nu + self.dt * nu_dot
 
             self.nu[:2] = np.clip(self.nu[:2], -5.0,  5.0)
@@ -285,11 +292,18 @@ class BebopWebotsFullSim(Node):
 
         self._step_gimbal()
 
+        gimbal_pitch_rad = math.radians(-self.gimbal_pitch_current_deg)
+        
+        # Perfect gimbal stabilization using quaternion composition:
+        # q_gimbal_world = R_z(psi) * R_y(gimbal_pitch_rad)
+        q_gimbal_world = quaternion_from_euler(0.0, gimbal_pitch_rad, psi)
+        q_drone = [qx, qy, qz, qw]
+        
+        # Relative rotation of gimbal in drone body frame
+        gqx, gqy, gqz, gqw = quaternion_multiply(quaternion_inverse(q_drone), q_gimbal_world)
+        self.gimbal_q = (gqx, gqy, gqz, gqw)
+
         if self.gimbal_node:
-            gimbal_pitch_rad = math.radians(-self.gimbal_pitch_current_deg)
-            g_roll  = -roll
-            g_pitch = -pitch + gimbal_pitch_rad
-            gqx, gqy, gqz, gqw = quaternion_from_euler(g_roll, g_pitch, 0.0)
             g_angle = 2.0 * math.acos(max(-1.0, min(1.0, gqw)))
             g_den   = math.sqrt(max(0.0, 1.0 - gqw * gqw))
             g_axis  = (
@@ -336,6 +350,20 @@ class BebopWebotsFullSim(Node):
         t.transform.rotation.w = qw
         self.tf_br.sendTransform(t)
 
+        # Publish relative transform from bebop_link to camera_gimbal
+        t_gimbal = TransformStamped()
+        t_gimbal.header.stamp = now
+        t_gimbal.header.frame_id = "bebop_link"
+        t_gimbal.child_frame_id = "camera_gimbal"
+        t_gimbal.transform.translation.x = 0.12
+        t_gimbal.transform.translation.y = 0.0
+        t_gimbal.transform.translation.z = -0.05
+        t_gimbal.transform.rotation.x = self.gimbal_q[0]
+        t_gimbal.transform.rotation.y = self.gimbal_q[1]
+        t_gimbal.transform.rotation.z = self.gimbal_q[2]
+        t_gimbal.transform.rotation.w = self.gimbal_q[3]
+        self.tf_br.sendTransform(t_gimbal)
+
     def publish_imu(self, qx, qy, qz, qw):
         msg = Imu()
         msg.header.stamp    = self.get_clock().now().to_msg()
@@ -379,6 +407,7 @@ class BebopWebotsFullSim(Node):
         msg.twist.twist.angular.z = float(self.nu[3])
 
         self.pub_odom.publish(msg)
+        self.pub_fullodom.publish(msg)
 
     def _cam_publish_loop(self):
         while True:

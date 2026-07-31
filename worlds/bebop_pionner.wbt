@@ -99,6 +99,16 @@ DEF PIONEER_3AT Pioneer3at {
           }
           geometry Box { size 0.3 0.3 0.02  }
         }
+        # Front Indicator (Red sphere)
+        Pose {
+          translation 0.16 0 0.01
+          children [
+            Shape {
+              appearance PBRAppearance { baseColor 1 0 0 roughness 0.2 }
+              geometry Sphere { radius 0.02 }
+            }
+          ]
+        }
       ]
     }
   ]
