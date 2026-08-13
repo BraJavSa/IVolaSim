@@ -15,8 +15,8 @@ from tf_transformations import quaternion_from_euler, quaternion_inverse, quater
 from controller import Supervisor
 
 
-_F1 = np.diag([0.823345, 0.641387, 3.808688, 4.260513])
-_F2 = np.diag([1.089067, 0.566075, 3.741447, 4.080277])
+_F1 = np.diag([0.921527, 1.053286, 4.173221, 8.772786])
+_F2 = np.diag([0.247044, 0.395160, 1.975836, 6.101834])
 
 CMD_TIMEOUT_S = 1.0 / 5.0
 
