@@ -313,7 +313,7 @@ class BebopWebotsFullSim(Node):
             self.gimbal_node.getField("rotation").setSFRotation(g_axis + [g_angle])
 
         self.publish_imu(qx, qy, qz, qw)
-        self.publish_tfs(qx, qy, qz, qw)
+        self.publish_tfs(qx, qy, qz, qw, roll, pitch)
         self.publish_odom(qx, qy, qz, qw)
         self.publish_xy()
         self.publish_z()
@@ -335,34 +335,93 @@ class BebopWebotsFullSim(Node):
                             [0, 0, 1, self.prop_angle * (1 if i % 2 == 0 else -1)]
                         )
 
-    def publish_tfs(self, qx, qy, qz, qw):
+    def publish_tfs(self, qx, qy, qz, qw, roll=0.0, pitch=0.0):
         now = self.get_clock().now().to_msg()
-        t   = TransformStamped()
-        t.header.stamp    = now
-        t.header.frame_id = "odom"
-        t.child_frame_id  = "bebop_link"
-        t.transform.translation.x = float(self.eta[0])
-        t.transform.translation.y = float(self.eta[1])
-        t.transform.translation.z = float(self.eta[2])
-        t.transform.rotation.x = qx
-        t.transform.rotation.y = qy
-        t.transform.rotation.z = qz
-        t.transform.rotation.w = qw
-        self.tf_br.sendTransform(t)
+        tfs = []
 
-        # Publish relative transform from bebop_link to camera_gimbal
+        # 1. odom -> bebop_link
+        t_odom = TransformStamped()
+        t_odom.header.stamp = now
+        t_odom.header.frame_id = "odom"
+        t_odom.child_frame_id = "bebop_link"
+        t_odom.transform.translation.x = float(self.eta[0])
+        t_odom.transform.translation.y = float(self.eta[1])
+        t_odom.transform.translation.z = float(self.eta[2])
+        t_odom.transform.rotation.x = qx
+        t_odom.transform.rotation.y = qy
+        t_odom.transform.rotation.z = qz
+        t_odom.transform.rotation.w = qw
+        tfs.append(t_odom)
+
+        # 2. bebop_link -> base_link_ekf
+        t_ekf = TransformStamped()
+        t_ekf.header.stamp = now
+        t_ekf.header.frame_id = "bebop_link"
+        t_ekf.child_frame_id = "base_link_ekf"
+        t_ekf.transform.translation.x = 0.0
+        t_ekf.transform.translation.y = 0.0
+        t_ekf.transform.translation.z = 0.0
+        t_ekf.transform.rotation.w = 1.0
+        tfs.append(t_ekf)
+
+        # 3. bebop_link -> absolute_cam_link
+        t_abs = TransformStamped()
+        t_abs.header.stamp = now
+        t_abs.header.frame_id = "bebop_link"
+        t_abs.child_frame_id = "absolute_cam_link"
+        t_abs.transform.translation.x = 0.12
+        t_abs.transform.translation.y = 0.0
+        t_abs.transform.translation.z = 0.01
+        tilt_offset = -10.0 * math.pi / 180.0
+        q_tilt = quaternion_from_euler(0.0, -tilt_offset, 0.0)
+        t_abs.transform.rotation.x = q_tilt[0]
+        t_abs.transform.rotation.y = q_tilt[1]
+        t_abs.transform.rotation.z = q_tilt[2]
+        t_abs.transform.rotation.w = q_tilt[3]
+        tfs.append(t_abs)
+
+        # 4. bebop_link -> camera_link
+        t_cam = TransformStamped()
+        t_cam.header.stamp = now
+        t_cam.header.frame_id = "bebop_link"
+        t_cam.child_frame_id = "camera_link"
+        t_cam.transform.translation.x = 0.12
+        t_cam.transform.translation.y = 0.0
+        t_cam.transform.translation.z = 0.02
+        current_pitch_rad = math.radians(self.gimbal_pitch_current_deg)
+        q_pitch = quaternion_from_euler(0.0, -current_pitch_rad, 0.0)
+        t_cam.transform.rotation.x = q_pitch[0]
+        t_cam.transform.rotation.y = q_pitch[1]
+        t_cam.transform.rotation.z = q_pitch[2]
+        t_cam.transform.rotation.w = q_pitch[3]
+        tfs.append(t_cam)
+
+        # 5. camera_link -> camera_gimbal
         t_gimbal = TransformStamped()
         t_gimbal.header.stamp = now
-        t_gimbal.header.frame_id = "bebop_link"
+        t_gimbal.header.frame_id = "camera_link"
         t_gimbal.child_frame_id = "camera_gimbal"
-        t_gimbal.transform.translation.x = 0.12
+        t_gimbal.transform.translation.x = 0.0
         t_gimbal.transform.translation.y = 0.0
-        t_gimbal.transform.translation.z = -0.05
-        t_gimbal.transform.rotation.x = self.gimbal_q[0]
-        t_gimbal.transform.rotation.y = self.gimbal_q[1]
-        t_gimbal.transform.rotation.z = self.gimbal_q[2]
-        t_gimbal.transform.rotation.w = self.gimbal_q[3]
-        self.tf_br.sendTransform(t_gimbal)
+        t_gimbal.transform.translation.z = 0.0
+        
+        gimbal_abs_max = math.radians(20.0)
+        gimbal_abs_min = math.radians(-100.0)
+        gimbal_max = gimbal_abs_max - current_pitch_rad
+        gimbal_min = gimbal_abs_min - current_pitch_rad
+        limited_pitch = max(gimbal_min, min(gimbal_max, float(pitch)))
+
+        q_pitch_comp = quaternion_from_euler(0.0, -limited_pitch, 0.0)
+        q_roll_comp = quaternion_from_euler(-float(roll), 0.0, 0.0)
+        q_total_comp = quaternion_multiply(q_roll_comp, q_pitch_comp)
+
+        t_gimbal.transform.rotation.x = q_total_comp[0]
+        t_gimbal.transform.rotation.y = q_total_comp[1]
+        t_gimbal.transform.rotation.z = q_total_comp[2]
+        t_gimbal.transform.rotation.w = q_total_comp[3]
+        tfs.append(t_gimbal)
+
+        self.tf_br.sendTransform(tfs)
 
     def publish_imu(self, qx, qy, qz, qw):
         msg = Imu()
